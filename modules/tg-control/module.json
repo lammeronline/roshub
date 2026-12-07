@@ -1,8 +1,8 @@
 {
   "name": "tg-control",
-  "version": "v0.9.0",
+  "version": "v1.0.0",
   "min_core": "v0.1.11",
   "min_routeros": "v7.25",
   "files": ["rh-tg-control.rsc"],
-  "scheduler": {"interval": "3s", "start-time": "startup"}
+  "scheduler": {"interval": "30s", "start-time": "startup"}
 }

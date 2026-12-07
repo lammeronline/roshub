@@ -1,9 +1,18 @@
 # RH:tg-control:rh-tg-control
-# Telegram bot control: polls getUpdates every 10s (short poll, not a held
-# connection - RouterOS has no background long-poll, so "long polling" here
-# means "ask again on every scheduler tick"), accepts commands only from
-# whitelisted chats, and requires typing "/confirm <token>" for anything
-# dangerous rather than running it straight away.
+# Telegram bot control: a genuine long poll - /tool fetch holds each
+# getUpdates request open (idle-timeout=30s) while Telegram itself holds the
+# connection for up to 25s waiting for a new message, so a reply typically
+# arrives within a fraction of a second of being sent, not "up to N seconds
+# later" the way a short re-poll-every-tick design would. Run as one script
+# that loops forever once started (see the bottom of this file), not
+# re-invoked by its scheduler on every tick - that scheduler now only exists
+# as a supervisor: if the loop ever dies (a genuine crash, not an ordinary
+# failed fetch, which is handled and retried inside the loop itself), the
+# next scheduler tick notices and restarts it.
+#
+# Accepts commands only from whitelisted chats, and requires typing
+# "/confirm <token>" for anything dangerous rather than running it straight
+# away.
 #
 # NEVER executes arbitrary text from chat - only the fixed commands handled
 # below, plus whatever a module registers via rhTgRegisterCommand (run as
@@ -22,14 +31,17 @@
 :global rhPkgRemove
 :global rhLogGet
 :global rhNow
-:global rhLockTry
-:global rhLockRelease
 
-# Guards against this scheduler's own next tick overlapping a run still stuck
-# on a slow getUpdates fetch - see rh-core's rhLockTry for why this matters.
-:if ([$rhLockTry name="tg-control" maxAgeSec=30] = 0) do={
-  :error "previous run still in progress"
+# Not rhLockTry/rhLockRelease (core's re-entrancy guard, meant for a run that
+# takes a few seconds at most and auto-expires if stuck) - this script is
+# meant to run for as long as the router is up, so it needs its own flag
+# held for that entire time and only ever cleared on an actual exit.
+:global rhTgLongPollActive
+:if ([:typeof $rhTgLongPollActive] = "nothing") do={ :set rhTgLongPollActive 0 }
+:if ($rhTgLongPollActive = 1) do={
+  :error "long-poll loop already running"
 }
+:set rhTgLongPollActive 1
 
 :global rhTgState
 :global rhTgCommands
@@ -612,9 +624,24 @@
 # plain :local, because ":set" to an outer :local from inside a ":do{}"
 # block does not propagate back out - it silently mutates a scoped copy,
 # which otherwise left this offset permanently stuck after the first poll.
+#
+# timeout=25 is Telegram's own long-poll wait: it holds the HTTP response
+# open for up to 25s, returning immediately once a new update exists.
+# idle-timeout=30s is /tool fetch's own read timeout - confirmed on the CHR
+# stand that the default (10s) cuts the request off before Telegram ever
+# gets to respond, since Telegram sends nothing at all while it's waiting.
+#
+# The whole loop sits inside one more :do/on-error on top of each
+# iteration's own - every anticipated failure (no token yet, a network
+# blip) is caught and retried without ever reaching here, so this outer one
+# is only a last resort: if something truly unexpected still kills the loop,
+# rhTgLongPollActive must still get reset, or the supervisor scheduler would
+# see it "still running" forever and never restart it.
 :do {
-  :local url ("https://api.telegram.org/bot" . [$rhSecretGet key="tg.token" dflt=""] . "/getUpdates?offset=" . ($rhTgState->"offset") . "&timeout=0")
-  :local r [/tool fetch url=$url as-value output=user]
+:while (true) do={
+:do {
+  :local url ("https://api.telegram.org/bot" . [$rhSecretGet key="tg.token" dflt=""] . "/getUpdates?offset=" . ($rhTgState->"offset") . "&timeout=25")
+  :local r [/tool fetch url=$url idle-timeout=30s as-value output=user]
   :if (($r->"status") = "finished") do={
     :local parsed [:deserialize from=json ($r->"data")]
     :if (($parsed->"ok") = true) do={
@@ -744,8 +771,12 @@
     }
   }
 } on-error={
-  [$rhLog module="tg-control" level="debug" text="getUpdates failed (no token yet?)"]
+  [$rhLog module="tg-control" level="debug" text="getUpdates failed (no token yet, or a network blip) - retrying shortly"]
+  :delay 3s
 }
-
 [$rhStateSaveThrottled module="tg-control" data=$rhTgState minIntervalSec=60]
-[$rhLockRelease name="tg-control"]
+}
+} on-error={
+  [$rhLog module="tg-control" level="crit" text="long-poll loop crashed unexpectedly - supervisor will restart it"]
+}
+:set rhTgLongPollActive 0
