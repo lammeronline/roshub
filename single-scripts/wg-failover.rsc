@@ -10,8 +10,10 @@
 #
 # What it does, independently for every tunnel listed in
 # $wgFailoverTunnels below:
-#   - Pings a primary target through the tunnel; on failure, falls back to a
-#     secondary target before concluding the tunnel is actually down.
+#   - Pings a shared primary target through the tunnel; on failure, falls
+#     back to a shared secondary target before concluding it's actually
+#     down (same two targets for every tunnel - only the route comments to
+#     toggle differ per tunnel).
 #   - Down is immediate (first failed check disables that tunnel's VPN
 #     routes) so traffic doesn't sit waiting on a dead tunnel.
 #   - Up only happens after $wgFailoverRecoverAfter consecutive successful
@@ -20,10 +22,9 @@
 #     down for longer than $wgFailoverForceRecoverAfter, it recovers anyway
 #     rather than wait forever for an unbroken streak that a
 #     lingering-flaky connection might never produce.
-#   - Toggles every route whose comment is in that tunnel's own
-#     "route-comments" list (not just one - the production setup splits
-#     general VPN traffic and VPN DNS into two separately routed tables,
-#     each with its own route/comment).
+#   - Toggles every route whose comment is listed for that tunnel (not just
+#     one - the production setup splits general VPN traffic and VPN DNS
+#     into two separately routed tables, each with its own route/comment).
 #   - After any route toggle for a tunnel, flushes existing web connections
 #     (TCP 80/443, UDP 443) that aren't already going out a VPN-sourced
 #     address, so browsers/apps reconnect via the new path immediately
@@ -40,19 +41,17 @@
 # (untested here, so not worth risking on a production router).
 
 # ---- configuration ------------------------------------------------------
-# One entry per tunnel to watch. To add a second tunnel, add another entry
-# here - no second script/scheduler needed, the main loop below handles
-# every tunnel listed.
-:global wgFailoverTunnels {
-  "wg2"={
-    "ping-primary"="149.112.112.112";
-    "ping-secondary"="1.0.0.1";
-    "route-comments"={"ROUTE: vpn table via wg2"; "ROUTE: vpndns table via wg2"}
-  }
-}
-# Shared across every tunnel above - per-tunnel overrides aren't needed for
-# how this is used today, but could be added to each tunnel's map the same
-# way "ping-primary" etc. are if that ever changes.
+# Comma-separated tunnel names to watch - add a second by just adding its
+# name here, no second script/scheduler needed. For each name "wgN", the
+# routes it toggles are found by comment, built automatically as
+# "ROUTE: vpn table via wgN" and "ROUTE: vpndns table via wgN" - the exact
+# naming this router's routes already use, so a tunnel is added by naming
+# it here, not by also spelling out its route comments separately.
+:global wgFailoverTunnels "wg2"
+# Same ping targets for every tunnel above.
+
+:global wgFailoverPingPrimary "149.112.112.112"
+:global wgFailoverPingSecondary "1.0.0.1"
 :global wgFailoverPingCount 3
 :global wgFailoverPingInterval "300ms"
 :global wgFailoverRecoverAfter 3
@@ -114,17 +113,17 @@
 }
 
 # ---- health check, once per configured tunnel ---------------------------
-:foreach tunnelName,cfg in=$wgFailoverTunnels do={
+:foreach tunnelName in=[:toarray $wgFailoverTunnels] do={
+  :local routeComments {("ROUTE: vpn table via " . $tunnelName); ("ROUTE: vpndns table via " . $tunnelName)}
   :local st ($wgFailoverState->$tunnelName)
   :if ([:typeof $st] = "nothing") do={
     :set st [:toarray ""]
     :set ($st->"ok-count") 0
     :set ($st->"down-since") 0
   }
-  :local routeComments ($cfg->"route-comments")
 
-  :local got [/ping ($cfg->"ping-primary") count=$wgFailoverPingCount interval=$wgFailoverPingInterval]
-  :if ($got = 0) do={ :set got [/ping ($cfg->"ping-secondary") count=$wgFailoverPingCount interval=$wgFailoverPingInterval] }
+  :local got [/ping $wgFailoverPingPrimary count=$wgFailoverPingCount interval=$wgFailoverPingInterval]
+  :if ($got = 0) do={ :set got [/ping $wgFailoverPingSecondary count=$wgFailoverPingCount interval=$wgFailoverPingInterval] }
 
   # "Off" is read from the first comment's route - all routes in the list
   # are always kept in lock-step by wgFailoverRoutesOff/On, so any one of
